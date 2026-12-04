@@ -17,6 +17,8 @@ CSV → PostgreSQL 적재 (법령)
   6. 이번에 새로 들어간 이력을 건별로 {logs_path}/{ymd}/{mode}/load_hst_*.log 에 기록 (탭 구분)
   개정이력 insert 는 ON CONFLICT DO NOTHING (멱등). 개정이력·수집실패 테이블은 TRUNCATE 하지 않음
 SQL 은 db/law_sql.py, 접속·점검은 db/connection.py
+
+유권해석·결정례(run_dts, full 전용): 내역 UPSERT(TRUNCATE 없음) + 수집실패 테이블 반영, SQL 은 db/dts_sql.py
 """
 from __future__ import annotations
 
@@ -27,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 
 from common.utils import fmt_elapsed, run_dir
-from db import law_sql
+from db import dts_sql, law_sql
 from db.connection import connect
 from db.connection import precheck as db_precheck
 
@@ -52,7 +54,7 @@ def setup_logger(logs_path: str, ymd: str, mode: str) -> logging.Logger:
 
 
 def precheck(cfg: dict, logger) -> None:
-    db_precheck(cfg.get('db'), law_sql.expected_columns(), logger)
+    db_precheck(cfg.get('db'), {**law_sql.expected_columns(), **dts_sql.expected_columns()}, logger)
 
 
 def _write_hst_log(conn, path: Path) -> int:
@@ -171,6 +173,79 @@ def run(cfg: dict, ymd: str, mode: str, logger=None) -> None:
         if hst_tmp.exists():
             hst_tmp.unlink()                 # 롤백됐으므로 상세 로그도 폐기
         logger.error(f'[ROLLBACK] load 실패 (DB 변경 없음) | 소요: {fmt_elapsed(time.time() - start)} | 원인: {e}')
+        raise
+    finally:
+        conn.close()
+
+
+
+def run_dts(cfg: dict, ymd: str, job: str, logger=None) -> None:
+    """유권해석·결정례 적재 (full 전용, 단일 트랜잭션)
+      1. CSV → 임시테이블 (내역, 수집실패)
+      2. 내역 UPSERT (값이 바뀐 행만 UPDATE)
+      3. 수집실패: 이번에 실패하지 않은 건 삭제(해소) → 이번 실패 upsert
+    """
+    table, fail_table = dts_sql.JOBS[job]
+    if logger is None:
+        logger = setup_logger(cfg['logs_path'], ymd, 'full')
+    csv_dir = run_dir(cfg['csv_path'], ymd, 'full')
+
+    files = {}
+    for t in (table, fail_table):
+        files[t] = sorted(glob.glob(str(csv_dir / f'{t}_????_{ymd}.csv')))
+        if not files[t]:
+            raise FileNotFoundError(f'CSV 없음: {csv_dir}/{t}_????_{ymd}.csv')
+
+    params = {'pgm_id': PGM_ID, 'clct_ymd': ymd}
+    conn = connect(cfg['db'])
+    start = time.time()
+    try:
+        conn.autocommit = False
+        cur = conn.cursor()
+        cur.execute("SET LOCAL statement_timeout = 0")
+
+        # 1. CSV → 임시테이블
+        for t in (table, fail_table):
+            cur.execute(dts_sql.create_tmp_sql(t))
+            rows = 0
+            for fpath in files[t]:
+                with open(fpath, 'rb') as f:
+                    cur.copy_expert(dts_sql.copy_sql(t), f)
+                rows += cur.rowcount
+            cur.execute(dts_sql.delete_invalid_sql(t))
+            if cur.rowcount:
+                logger.warning(f'[load] {t}: 키/필수값 이상 행 {cur.rowcount:,}건 제외')
+            logger.info(f'[load] {t}: CSV {rows:,}건 (파일 {len(files[t])}개)')
+
+        # 2. 내역 UPSERT
+        cur.execute(dts_sql.count_new_sql(table))
+        new_rows = cur.fetchone()[0]
+        cur.execute(dts_sql.upsert_sql(table), params)
+        logger.info(f'[load] {table}: 신규 {new_rows:,}건 / 변경 {cur.rowcount - new_rows:,}건')
+
+        # 3. 수집실패 (해소 삭제 → 이번 실패 upsert)
+        cur.execute(dts_sql.resolve_fail_sql(fail_table))
+        resolved = cur.rowcount
+        cur.execute(dts_sql.count_new_fail_sql(fail_table))
+        new_fail = cur.fetchone()[0]
+        cur.execute(dts_sql.upsert_fail_sql(fail_table), params)
+        msg = (f'[load] {fail_table}: 이번 실패 {cur.rowcount:,}건 (신규 {new_fail:,} / 계속 실패 '
+               f'{cur.rowcount - new_fail:,}) | 해소 삭제 {resolved:,}건')
+        if cur.rowcount:
+            logger.warning(msg + ' (실패 건은 이번 적재에서 제외됨)')
+        else:
+            logger.info(msg)
+
+        conn.commit()
+        logger.info(f'[완료] load {job} COMMIT | 소요: {fmt_elapsed(time.time() - start)}')
+
+        cur = conn.cursor()
+        for t in (table, fail_table):
+            cur.execute(dts_sql.count_sql(t))
+            logger.info(f'[현황] {t}: {cur.fetchone()[0]:,}건')
+    except Exception as e:
+        conn.rollback()
+        logger.error(f'[ROLLBACK] load {job} 실패 (DB 변경 없음) | 소요: {fmt_elapsed(time.time() - start)} | 원인: {e}')
         raise
     finally:
         conn.close()

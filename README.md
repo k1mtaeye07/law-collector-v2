@@ -1,17 +1,19 @@
 # law-collector-v2
 
-국가법령정보 Open API(law.go.kr, XML)로 법령을 수집해 PostgreSQL에 적재한다.
+국가법령정보 Open API(law.go.kr, XML)로 법령·유권해석·결정례를 수집해 PostgreSQL에 적재한다.
 조·항 단위 본문과 개정이력(amendment / anomaly)을 관리한다. (v1: law-collector-v1)
 
 ## 실행
 
 ```
 cp config.yml.sample config.yml          # 환경별 값 수정
-python main.py all        <env>                              # 전체: DB점검 → law_list → law_detail → load full
-python main.py incr       <env> --efyd YYYYMMDD~YYYYMMDD     # 증분: 시행일자 범위의 연혁만 수집 → load incr
+python main.py all        <env>                              # 전체: DB점검 → 법령 → 유권해석 → 결정례 (각각 수집 후 적재)
+python main.py incr       <env> --efyd YYYYMMDD~YYYYMMDD     # 증분: 법령만 (유권해석·결정례는 full 전용 → all 에서만)
 python main.py law_list   <env> [--efyd YYYYMMDD~YYYYMMDD]   # 법령 목록 → law_list CSV (--efyd 있으면 incr 폴더)
 python main.py law_detail <env> --mode full|incr             # 법령 본문 → tb_law_* CSV (+ 수집실패 CSV)
-python main.py load       <env> --mode full|incr [--ymd YYYYMMDD]   # CSV → DB (기본: 오늘 CSV)
+python main.py auth_int   <env>                              # 유권해석 전체 → tb_auth_int_dts CSV (+ 수집실패 CSV)
+python main.py de_case    <env>                              # 결정례 전체 → tb_dcsn_dts CSV (+ 수집실패 CSV)
+python main.py load       <env> --mode full|incr [--ymd YYYYMMDD] [--job law|auth_int|de_case]   # CSV → DB (기본: 오늘 CSV, law. auth_int·de_case 는 full 만)
 
 # 백그라운드 실행 (터미널 끊겨도 계속)
 nohup python3 main.py all <env> > all_$(date +%Y%m%d_%H%M).out 2>&1 &
@@ -40,9 +42,12 @@ nohup python3 main.py all <env> > all_$(date +%Y%m%d_%H%M).out 2>&1 &
 main.py              실행 진입점
 crawl/law_list.py    목록 수집 (law_list CSV, 본문 수집 대상)
 crawl/law_detail.py  본문 수집·파싱 (bas 3종 CSV)
+crawl/auth_int.py    유권해석 수집·파싱 (tb_auth_int_dts CSV)
+crawl/de_case.py     결정례 수집·파싱 (tb_dcsn_dts CSV)
 load_csv.py          CSV → DB 적재 절차
 db/connection.py     DB 접속, 테이블/컬럼 점검
 db/law_sql.py        법령 테이블 정의, 적재·이력 판별 SQL
+db/dts_sql.py        유권해석·결정례 테이블 정의, 적재 SQL
 common/              config, 로거, CSV writer, HTTP, XML 파싱, 해시·태그 추출
 ```
 
@@ -55,6 +60,10 @@ common/              config, 로거, CSV writer, HTTP, XML 파싱, 해시·태�
 | tb_law_para_bas | law_enfc_id, law_brch_no, para_no | 항 |
 | tb_law_atcl_amnd_hst | law_atcl_hsid | 조 개정이력 |
 | tb_law_para_amnd_hst | law_para_hsid | 항 개정이력 |
+| tb_auth_int_dts | auth_int_seq | 유권해석 (DDL: `db/ddl/tb_auth_int_dts.sql`) |
+| tb_dcsn_dts | dcsnst_id | 결정례, dcsnst_id = target+결정문일련번호 (DDL: `db/ddl/tb_dcsn_dts.sql`) |
+| tb_auth_int_clct_fail | auth_int_seq | 유권해석 본문 수집 실패 대상 (DDL: `db/ddl/tb_auth_int_clct_fail.sql`). 규칙은 tb_law_clct_fail 과 같음 |
+| tb_dcsn_clct_fail | dcsnst_id | 결정례 본문 수집 실패 대상 (DDL: `db/ddl/tb_dcsn_clct_fail.sql`). 규칙은 tb_law_clct_fail 과 같음 |
 | tb_law_clct_fail | law_enfc_id | 본문 수집 실패 대상 (DDL: `db/ddl/tb_law_clct_fail.sql`). 성공하면 삭제, 계속 실패하면 최종실패일자·오류만 갱신 |
 
 공통 컬럼: inpt_pgm_id, inpt_dt, chg_pgm_id, chg_dt (프로그램ID = DB에 쓰는 파일명, 확장자 제외. 예: load_csv)
@@ -72,6 +81,17 @@ common/              config, 로거, CSV writer, HTTP, XML 파싱, 해시·태�
 
 이력 insert는 `ON CONFLICT DO NOTHING`이라 반복 실행해도 새로 생긴 이력만 들어간다.
 개정이력·수집실패 테이블은 TRUNCATE 하지 않는다. 실패 시 전체 ROLLBACK.
+
+### 유권해석·결정례 (full 전용, load_csv.run_dts)
+
+해석일자·의결일자가 없는 건이 있고 최신 판별 기준이 없어 증분은 하지 않는다. `all`(토요일)에서만 수집·적재.
+
+1. 내역 UPSERT (값이 바뀐 행만 update → chg_dt 갱신). TRUNCATE 하지 않음
+2. 수집 실패: 이번에 실패하지 않은 건 삭제(해소) 후 이번 실패 upsert (최초 실패 = inpt_dt, 최종 실패 = clct_ymd)
+
+중단 조건(적재 안 함)은 법령과 같다: 목록 조회 실패(totalCnt 또는 페이지 하나라도), 본문 연속 실패 500건.
+`all`에서 법령·유권해석·결정례 중 하나가 실패해도 나머지는 진행하고, 끝에 실패 작업을 알리며 종료코드 1.
+`de_case --target`(특정 기관만)은 테스트용 — 적재하면 다른 기관의 수집실패 행이 해소로 삭제된다.
 
 ### 중단 조건 (DB 변경 없이 종료)
 
