@@ -40,19 +40,6 @@ nohup sh -c "python3 main.py auth_int stg && python3 main.py load stg --mode ful
 `--ymd`를 생략하면 오늘 날짜 폴더의 CSV를 적재합니다. 수집이 자정을 넘겨 끝났다면 수집을 시작한 날짜를 꼭 지정하세요.
 유권해석·결정례는 full만 지원하므로 `load`할 때도 `--mode full`만 받습니다.
 
-### 운영 스케줄 (crontab 예시)
-
-일~금은 법령 증분(전날~당일 시행분), 토요일 새벽은 전체 수집입니다. 경로는 서버에 맞게 바꾸고, crontab 안에서는 `%`를 `\%`로 써야 합니다.
-
-```
-# 일~금 23:30 증분
-30 23 * * 0-5  cd /설치경로 && python3 main.py incr stg --efyd $(date -d yesterday +\%Y\%m\%d)~$(date +\%Y\%m\%d) > logs/incr_$(date +\%Y\%m\%d).out 2>&1
-# 토 01:00 전체 (금→토 넘어간 새벽)
-0 1 * * 6      cd /설치경로 && python3 main.py all stg > logs/all_$(date +\%Y\%m\%d).out 2>&1
-```
-
-금요일 증분이 끝나기 전에 토요일 전체가 시작되지 않도록 간격을 충분히 두세요.
-
 ### 출력 위치
 
 - CSV: `{csv_path}/{실행일}/{full|incr}/`
